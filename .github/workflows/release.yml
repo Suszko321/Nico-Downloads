@@ -1,0 +1,71 @@
+name: Publish Windows playtest
+on:
+  push:
+    tags: ['windows-*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-windows
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ZIP: The-Nicomachean-Expedition-Windows-x64.zip
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Retrieve the tested ZIP
+        env:
+          RECEIVER_KEY: ${{ secrets.RELEASE_RECEIVER_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF_NAME =~ ^windows-[0-9]+-[0-9]+$ ]]
+          tag=$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)
+          # Only an encrypted, short-lived URL for the single game ZIP crosses repositories.
+          gh api "repos/$GH_REPO/git/tags/$tag" --jq .message |
+            base64 -d | openssl cms -decrypt -inform DER -inkey <(printf '%s\n' "$RECEIVER_KEY") > "$RUNNER_TEMP/request"
+          url=$(jq -er .url "$RUNNER_TEMP/request")
+          echo "::add-mask::$url"
+          [[ $url == https://release-assets.githubusercontent.com/* ]]
+          [[ $(jq -er .tag "$RUNNER_TEMP/request") == "$GITHUB_REF_NAME" ]]
+          hash=$(jq -er .sha256 "$RUNNER_TEMP/request")
+          [[ $hash =~ ^[a-f0-9]{64}$ ]]
+          curl -fsS --retry 3 -o "$ZIP" "$url"
+          echo "$hash  $ZIP" | sha256sum -c -
+          echo "SHA256=$hash" >> "$GITHUB_ENV"
+
+      - name: Verify the game package
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, zipfile
+          with zipfile.ZipFile(os.environ['ZIP']) as game:
+              expected = ['Godot notices.txt', 'README.txt', 'The Nicomachean Expedition.exe']
+              if sorted(game.namelist()) != expected or game.testzip() is not None:
+                  raise SystemExit('Unexpected or corrupt game archive')
+          PY
+
+      - name: Publish the verified Windows release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          latest=$(gh api "repos/$GH_REPO/releases?per_page=100" --jq '[.[] | select(.draft == false and .prerelease == false) | .tag_name] | .[]' | sort -V | tail -1)
+          if [[ -n $latest && $(printf '%s\n' "$tag" "$latest" | sort -V | tail -1) != "$tag" ]]; then
+            echo 'A newer release is already available.'
+            exit 0
+          fi
+          build=${tag#windows-}
+          gh release create "$tag" "$ZIP" --verify-tag --latest \
+            --title "The Nicomachean Expedition for Windows #${build%-*}" \
+            --notes "Extract $ZIP and open The Nicomachean Expedition.exe. For co-op, all players should use the same build.
+
+          SHA-256 \`$SHA256\`"
+          test "$(gh release view --json tagName --jq .tagName)" = "$tag"
